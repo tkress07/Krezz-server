@@ -6,6 +6,7 @@ import uuid
 import json
 import time
 import html
+import re
 import tempfile
 import threading
 import traceback
@@ -5016,6 +5017,171 @@ def stripe_webhook():
         return jsonify(success=True)
 
     return jsonify(success=True)
+
+# --- Resend: guest-friendly shipment notification (off until explicitly enabled) ---
+def _shipment_email_recipient(order_obj: Dict[str, Any]) -> str:
+    """Stripe's paid checkout email is authoritative; never use a public URL param."""
+    pay = order_obj.get("payment") or {}
+    if not pay.get("fulfillment_allowed"):
+        return ""
+    recipient = str(pay.get("email") or (order_obj.get("shipping") or {}).get("email") or "").strip()
+    if len(recipient) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", recipient):
+        return ""
+    return recipient
+
+
+def _shipment_tracking_link(tracking_number: str) -> str:
+    """USPS lookup for USPS-shaped labels in the current Slant shipments.
+
+    Do not claim the carrier is USPS: Slant reports SHIPPO (label platform),
+    not the actual carrier. If a different tracking format arrives, only send
+    the number rather than guessing a carrier or directing to a wrong site.
+    """
+    number = re.sub(r"[\s-]", "", str(tracking_number or ""))
+    if number.isascii() and number.isdigit() and len(number) in (20, 22) and number.startswith("9"):
+        return "https://tools.usps.com/go/TrackConfirmAction?" + urlencode({"tLabels": number})
+    return ""
+
+
+def _send_shipment_email_for_order(order_id: str, tracking_number: str) -> bool:
+    """Best-effort notification; never changes payment or Slant submission.
+
+    A file-locked claim prevents simultaneous webhook deliveries from emailing
+    twice. Resend's 24h idempotency key protects retries with the same payload.
+    This only runs for new shipped events after explicit activation.
+    """
+    if not env_bool("RESEND_TRACKING_EMAILS_ENABLED", False):
+        print(f"ℹ️ Tracking email disabled: order_id={order_id}")
+        return True
+
+    api_key = env_str("RESEND_API_KEY")
+    if not api_key:
+        print(f"❌ Tracking email unavailable: RESEND_API_KEY missing order_id={order_id}")
+        return False
+
+    tracking_number = str(tracking_number or "").strip()
+    if not tracking_number:
+        print(f"🟡 Tracking email skipped (no number): order_id={order_id}")
+        return True
+
+    claim_id = uuid.uuid4().hex
+    now = datetime.now(timezone.utc)
+
+    def _claim(order_obj: Dict[str, Any]):
+        fulfillment = order_obj.get("fulfillment") or {}
+        if str(fulfillment.get("tracking_number") or "").strip() != tracking_number:
+            return order_obj, False
+        recipient = _shipment_email_recipient(order_obj)
+        if not recipient:
+            print(f"🟡 Tracking email skipped (no valid paid checkout email): order_id={order_id}")
+            return order_obj, False
+        previous = order_obj.get("tracking_email") or {}
+        if previous.get("tracking_number") == tracking_number:
+            if previous.get("status") == "sent":
+                return order_obj, False
+            if previous.get("status") == "sending":
+                try:
+                    started = datetime.fromisoformat(str(previous.get("started_at") or "").replace("Z", "+00:00"))
+                    if started.tzinfo is None:
+                        started = started.replace(tzinfo=timezone.utc)
+                    if (now - started).total_seconds() < 120:
+                        return order_obj, False
+                except (ValueError, TypeError):
+                    pass
+        order_obj["tracking_email"] = {
+            "status": "sending",
+            "tracking_number": tracking_number,
+            "recipient": recipient,
+            "claim_id": claim_id,
+            "started_at": utc_iso(),
+            "attempts": int(previous.get("attempts") or 0) + 1,
+        }
+        return order_obj, True
+
+    saved, claimed = STORE.update(order_id, _claim)
+    if not claimed:
+        print(f"ℹ️ Tracking email already sent, in progress or not eligible: order_id={order_id}")
+        return True
+
+    recipient = saved["tracking_email"]["recipient"]
+    tracking_url = _shipment_tracking_link(tracking_number)
+    safe_number = html.escape(tracking_number)
+    if tracking_url:
+        text_line = f"Check tracking status: {tracking_url}"
+        link_html = '<p><a href="' + html.escape(tracking_url, quote=True) + '">Check tracking status</a></p>'
+    else:
+        text_line = "Use this number on your shipping carrier's tracking website."
+        link_html = ""
+
+    body_text = (
+        "Your KrezzCut custom beard stencil has shipped!\n\n"
+        f"Tracking number: {tracking_number}\n"
+        f"{text_line}\n\n"
+        "Questions? Reply to this email and our team will help.\n\n"
+        "KrezzCut | Scan It. Shape It. Shave It."
+    )
+    body_html = (
+        '<div style="font-family:Arial,sans-serif;max-width:580px;margin:auto;color:#202020">'
+        '<h2>Your KrezzCut order has shipped!</h2>'
+        '<p>Your custom beard stencil is on its way.</p>'
+        f'<p><strong>Tracking number:</strong> {safe_number}</p>'
+        f'{link_html}'
+        '<p>Questions? Reply to this email and our team will help.</p>'
+        '<p>Thanks for choosing KrezzCut.<br><strong>Scan It. Shape It. Shave It.</strong></p>'
+        '</div>'
+    )
+    idem_hash = hashlib.sha256(
+        f"krezzcut-shipped:{order_id}:{tracking_number}:{recipient.lower()}".encode("utf-8")
+    ).hexdigest()
+    payload = {
+        "from": "KrezzCut Shipping <tracking@krezzcut.com>",
+        "to": [recipient],
+        "reply_to": "krezzcut@gmail.com",
+        "subject": "Your KrezzCut order has shipped",
+        "text": body_text,
+        "html": body_html,
+    }
+
+    def _finalize(status: str, resend_id: str = "", error: str = "") -> None:
+        def _save(order_obj: Dict[str, Any]):
+            state = order_obj.get("tracking_email") or {}
+            if state.get("claim_id") != claim_id:
+                return order_obj, False
+            state["status"] = status
+            state["updated_at"] = utc_iso()
+            if resend_id:
+                state["resend_id"] = resend_id
+            if error:
+                state["error"] = error[:180]
+            state.pop("claim_id", None)
+            order_obj["tracking_email"] = state
+            return order_obj, True
+        STORE.update(order_id, _save)
+
+    try:
+        response = requests.post(
+            "https://api.resend.com/emails",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "Idempotency-Key": "krezzcut-shipped-" + idem_hash,
+            },
+            json=payload,
+            timeout=12,
+        )
+        if response.status_code < 200 or response.status_code >= 300:
+            raise RuntimeError(f"Resend HTTP {response.status_code}")
+        resend_id = str((response.json() or {}).get("id") or "").strip()
+        if not resend_id:
+            raise RuntimeError("Resend did not return an email id")
+        _finalize("sent", resend_id=resend_id)
+        print(f"✅ Tracking email accepted: order_id={order_id} resend_id={resend_id}")
+        return True
+    except Exception as exc:
+        _finalize("failed", error=str(exc))
+        print(f"❌ Tracking email failed: order_id={order_id} error={type(exc).__name__}: {exc}")
+        return False
+
 # --- Slant webhook (order.shipped) ---
 def verify_slant_webhook_signature(raw_body: bytes) -> Tuple[bool, str]:
     secret = (getattr(CFG, "slant_webhook_secret", "") or "").strip()
@@ -5120,6 +5286,10 @@ def slant_webhook():
     STORE.update(internal_order_id, _apply_shipped)
 
     print(f"✅ Slant shipped saved: order_id={internal_order_id} tracking={tracking_number}")
+    if not _send_shipment_email_for_order(internal_order_id, tracking_number):
+        # Shipment is already saved. A non-2xx response may trigger provider retry;
+        # the on-disk claim and Resend idempotency key guard against duplicates.
+        return jsonify({"ok": False, "shipment_saved": True, "email_retry_needed": True}), 503
     return jsonify({"ok": True}), 200
 
 
