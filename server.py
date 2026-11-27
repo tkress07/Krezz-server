@@ -2432,7 +2432,8 @@ def _partner_current_user() -> Optional[Dict[str, Any]]:
                 SELECT
                     u.id,
                     u.email,
-                    u.can_manage_payouts
+                    u.can_manage_payouts,
+                    u.can_manage_orders
                 FROM salon_users AS u
                 WHERE u.id = %s
                   AND u.active = TRUE
@@ -2480,6 +2481,7 @@ def _partner_current_user() -> Optional[Dict[str, Any]]:
         "user_id": int(user_row[0]),
         "email": str(user_row[1]),
         "can_manage_payouts": bool(user_row[2]),
+        "can_manage_orders": bool(user_row[3]),
         "salons": salons,
         "salon_count": len(salons),
     }
@@ -3801,6 +3803,151 @@ def partner_mark_stylist_paid(
             ),
         }
         return redirect(redirect_url)
+
+
+# ----------------------------
+# Read-only Krezzcut order management
+# ----------------------------
+def _order_tracking_values(value):
+    """Recognize tracking fields without assuming an undocumented payload shape."""
+    found = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            normalized = re.sub(r'[^a-z]', '', str(key).lower())
+            if normalized in ('trackingnumber', 'trackingnumbers', 'trackingcode'):
+                candidates = item if isinstance(item, list) else [item]
+                for candidate in candidates:
+                    if isinstance(candidate, (str, int)) and str(candidate).strip():
+                        found.append(str(candidate).strip())
+            elif isinstance(item, (dict, list)):
+                found.extend(_order_tracking_values(item))
+    elif isinstance(value, list):
+        for item in value:
+            found.extend(_order_tracking_values(item))
+    return list(dict.fromkeys(found))
+
+
+def _admin_order_summary(order_id, order):
+    payment = order.get('payment') or {}
+    shipping = order.get('shipping') or {}
+    slant = order.get('slant') or {}
+    fulfillment = order.get('fulfillment') or {}
+    created = _parse_utcish(payment.get('created') or order.get('created_at'))
+    age_hours = max(0, (datetime.utcnow() - created).total_seconds() / 3600) if created else None
+    return dict(
+        id=order_id, name=str(shipping.get('fullName') or shipping.get('name') or 'Unknown'),
+        email=str(shipping.get('email') or payment.get('email') or ''),
+        date=created.strftime('%b %d, %Y · %H:%M UTC') if created else 'Unknown',
+        age=int(age_hours // 24) if age_hours is not None else None,
+        age_hours=age_hours, payment=payment.get('status'),
+        amount=safe_int(payment.get('amount_total'), 0),
+        stripe_session=str(payment.get('stripe_session_id') or ''),
+        status=str(order.get('status') or 'unknown'),
+        slant_id=str(slant.get('publicOrderId') or fulfillment.get('slant_public_id') or ''),
+        slant_step=str(slant.get('step') or ''), shipping=shipping,
+        items=order.get('items') or [],
+        tracking=list(dict.fromkeys(_order_tracking_values(fulfillment) + _order_tracking_values(shipping))),
+        local_shipment=str(fulfillment.get('shipment_status') or fulfillment.get('status') or ''),
+        error=bool(order.get('slant_error') or slant.get('last_error')),
+        remote_status='Not checked', remote_fulfillment=None, remote_address={},
+        arrive_by='', updated='', attention=[], checked=False,
+    )
+
+
+def _admin_slant_lookup(row):
+    if not row['slant_id']:
+        row['remote_status'] = 'Not submitted'
+        return row
+    try:
+        # Only a single order GET; never create, process or retry an order.
+        from urllib.parse import quote
+        response = requests.get(
+            f"{CFG.slant_orders_endpoint.rstrip('/')}/{quote(row['slant_id'], safe='')}",
+            headers=slant_headers(), timeout=(3, 5), allow_redirects=False,
+        )
+        if response.status_code != 200:
+            raise RuntimeError('Lookup failed')
+        remote = (response.json().get('data') or {}).get('order') or {}
+        if remote.get('publicId') != row['slant_id']:
+            raise RuntimeError('Order ID mismatch')
+        row['remote_status'] = str(remote.get('status') or 'UNKNOWN').upper()
+        row['arrive_by'] = remote.get('arriveByDate') or ''
+        row['updated'] = remote.get('updatedAt') or ''
+        row['remote_fulfillment'] = remote.get('fulfillment')
+        row['remote_address'] = ((remote.get('customer') or {}).get('details') or {}).get('address') or {}
+        row['tracking'] = list(dict.fromkeys(row['tracking'] + _order_tracking_values(row['remote_fulfillment'])))
+        row['checked'] = True
+    except Exception:
+        row['remote_status'] = 'Lookup unavailable'
+        row['attention'].append('Unable to verify Slant status')
+    return row
+
+
+def _admin_order_alerts(row):
+    age = row['age_hours']
+    status = row['remote_status']
+    shipped = status in ('SHIPPED', 'DELIVERED', 'IN_TRANSIT')
+    if not row['slant_id'] and (age is None or age >= .25):
+        row['attention'].append('Not submitted to Slant — review')
+    if row['status'] == 'slant_failed' or row['error']:
+        row['attention'].append('Submission error recorded')
+    if row['checked']:
+        if status in ('FAILED', 'CANCELED', 'CANCELLED'):
+            row['attention'].append('Manufacturing exception')
+        if status == 'PRINTING' and age is not None and age >= 72:
+            row['attention'].append('Printing review needed (3+ days)')
+        if age is not None and age >= 168 and not shipped and not row['tracking']:
+            row['attention'].append('Shipping overdue — review (7+ days)')
+        if shipped and not row['tracking']:
+            row['attention'].append('Missing tracking number')
+        if status == 'UNKNOWN':
+            row['attention'].append('Unknown Slant status')
+        if row['local_shipment'].upper() in ('SHIPPED', 'DELIVERED', 'IN_TRANSIT') and not shipped:
+            row['attention'].append('Local shipment and Slant status disagree')
+    return row
+
+
+@app.route('/partner/orders', methods=['GET', 'POST'])
+def partner_order_management():
+    from concurrent.futures import ThreadPoolExecutor
+    current_user = _partner_current_user()
+    if current_user is None or not current_user.get('can_manage_orders'):
+        abort(403)
+    if request.method == 'POST' and not _partner_valid_csrf():
+        abort(400)
+    # POST keeps customer search terms out of URLs/access logs.
+    query = (request.form.get('q') or '').strip()[:200]
+    page = max(1, safe_int(request.form.get('page'), 1))
+    page_size = 10
+    rows = []
+    for order_id, order in STORE.all_orders().items():
+        payment = order.get('payment') or {}
+        if payment.get('livemode') is not True:
+            continue
+        if payment.get('status') not in ('paid', 'no_payment_required'):
+            continue
+        rows.append(_admin_order_summary(order_id, order))
+    rows.sort(key=lambda r: r['age_hours'] if r['age_hours'] is not None else -1, reverse=True)
+    total = len(rows)
+    if query:
+        rows = [r for r in rows if query.casefold() in ' '.join(
+            r[k] for k in ('name', 'email', 'id', 'slant_id', 'stripe_session')
+        ).casefold()]
+    matched = len(rows)
+    pages = max(1, (matched + page_size - 1) // page_size)
+    page = min(page, pages)
+    rows = rows[(page - 1) * page_size:page * page_size]
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        rows = list(pool.map(_admin_slant_lookup, rows))
+    rows = [_admin_order_alerts(r) for r in rows]
+    rows.sort(key=lambda r: bool(r['attention']), reverse=True)
+    return render_template('orders.html', current_user=current_user, rows=rows,
+        query=query, total=total, matched=matched, page=page, pages=pages,
+        needs_attention=sum(bool(r['attention']) for r in rows),
+        printing=sum(r['remote_status'] == 'PRINTING' for r in rows),
+        shipped=sum(r['remote_status'] in ('SHIPPED', 'DELIVERED', 'IN_TRANSIT') for r in rows),
+        checked_at=datetime.now(timezone.utc).strftime('%b %d, %Y · %H:%M UTC'),
+        csrf_token=_partner_csrf_token())
 
 
 @app.route("/partner", methods=["GET"])
