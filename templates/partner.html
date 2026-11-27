@@ -682,6 +682,12 @@
           <button class="button-secondary" type="submit">Sign out</button>
         </form>
       </header>
+      {% if current_user.can_manage_orders %}
+      <nav class="location-pills location-switcher" aria-label="Dashboard navigation">
+        <a class="location-pill active" href="{{ url_for('partner_dashboard') }}">Partner Reporting</a>
+        <a class="location-pill" href="{{ url_for('partner_order_management') }}">Order Management</a>
+      </nav>
+      {% endif %}
 
       <section class="hero">
         <div>
