@@ -60,7 +60,7 @@ except Exception:
     # the PostgreSQL driver is unavailable for any reason.
     psycopg = None
 
-APP_VERSION = "KrezzServer/2.6.1-100-mold-cap"
+APP_VERSION = "KrezzServer/2.6.2-stl-integrity"
 
 app = Flask(__name__)
 
@@ -383,8 +383,79 @@ def stl_path_for(job_id: str) -> str:
     return os.path.join(CFG.upload_dir, f"{job_id}.stl")
 
 
+class STLValidationError(ValueError):
+    """The file is not a structurally complete binary STL."""
+
+
+def _valid_stl_job_id(job_id: str) -> bool:
+    # UUIDs and existing short job IDs are supported; never accept paths.
+    return bool(re.fullmatch(r"[A-Za-z0-9_-]{1,200}", job_id or ""))
+
+
+def _validate_binary_stl(stream, *, repair_extra_cr: bool = False) -> Dict[str, Any]:
+    """Validate binary framing; not a manifold/printability test.
+
+    Only a newly staged upload may be repaired. Never strip bytes from a
+    complete STL, and never guess at missing or otherwise malformed data.
+    """
+    stream.seek(0)
+    header = stream.read(84)
+    if len(header) != 84:
+        raise STLValidationError("Incomplete binary STL header")
+    triangles = int.from_bytes(header[80:84], "little")
+    if triangles == 0:
+        raise STLValidationError("Binary STL contains zero triangles")
+    expected = 84 + 50 * triangles
+    stream.seek(0, os.SEEK_END)
+    size = stream.tell()
+    repaired = False
+    if repair_extra_cr and size == expected + 1:
+        stream.seek(expected)
+        if stream.read(1) == b"\r":
+            stream.truncate(expected)
+            stream.flush()
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            repaired = True
+    if size != expected:
+        raise STLValidationError(
+            f"Binary STL size mismatch: expected={expected} actual={size}"
+        )
+    stream.seek(0)
+    return {"size_bytes": size, "triangles": triangles, "repaired_extra_cr": repaired}
+
+
+def _save_validated_stl(file, job_id: str) -> Dict[str, Any]:
+    """Stage, validate, and atomically publish a complete upload."""
+    if not _valid_stl_job_id(job_id):
+        raise STLValidationError("Invalid STL job_id")
+    fd, tmp_path = tempfile.mkstemp(prefix=".stl-upload-", suffix=".tmp", dir=CFG.upload_dir)
+    try:
+        with os.fdopen(fd, "w+b") as tmp:
+            file.save(tmp)
+            tmp.flush()
+            info = _validate_binary_stl(tmp, repair_extra_cr=True)
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, stl_path_for(job_id))
+        return info
+    finally:
+        # A rejected upload must not overwrite an existing valid file.
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            pass
+
+
 def stl_exists(job_id: str) -> bool:
-    return os.path.exists(stl_path_for(job_id))
+    """True only for an existing, structurally valid binary STL."""
+    if not _valid_stl_job_id(job_id):
+        return False
+    try:
+        with open(stl_path_for(job_id), "rb") as stream:
+            _validate_binary_stl(stream)
+        return True
+    except (OSError, STLValidationError):
+        return False
 
 
 # ----------------------------
@@ -1282,15 +1353,12 @@ def slant_upload_stl(job_id: str, owner_id: str = "") -> str:
     if not pid:
         raise RuntimeError("SLANT_PLATFORM_ID is missing/blank at runtime.")
 
+    if not _valid_stl_job_id(job_id):
+        raise STLValidationError("Invalid STL job_id")
     local_path = stl_path_for(job_id)
-    if not os.path.exists(local_path):
-        raise RuntimeError(f"STL not found on server: {local_path}")
-
-    size_bytes = os.path.getsize(local_path)
-    if size_bytes < 84:
-        raise RuntimeError(
-            f"STL appears incomplete: job_id={job_id} size_bytes={size_bytes}"
-        )
+    # Check before creating any Slant upload placeholder.
+    with open(local_path, "rb") as stl_file:
+        size_bytes = _validate_binary_stl(stl_file)["size_bytes"]
 
     owner_value = (owner_id or job_id).strip()
     request_payload = {
@@ -1359,6 +1427,8 @@ def slant_upload_stl(job_id: str, owner_id: str = "") -> str:
 
     # Never send Slant auth headers to the presigned S3 URL.
     with open(local_path, "rb") as stl_file:
+        # Check the actual opened stream immediately before sending its bytes.
+        _validate_binary_stl(stl_file)
         put_resp = requests.put(
             presigned_url,
             data=stl_file,
@@ -1839,7 +1909,7 @@ def submit_paid_order_to_slant(order_id: str) -> None:
     missing = missing_stls_for_items(items)
     if missing:
         raise RuntimeError(
-            f"Missing STL(s) on server for job_id(s): {missing}"
+            f"Missing or invalid STL(s) on server for job_id(s): {missing}"
         )
 
     _set_slant_step(order_id, "uploading_files")
@@ -4652,9 +4722,27 @@ def upload_stl():
     if not job_id or not file:
         return jsonify({"error": "Missing job_id or file"}), 400
 
+    if not _valid_stl_job_id(job_id):
+        return jsonify({"error": "Invalid job_id", "code": "INVALID_STL"}), 400
+
     save_path = stl_path_for(job_id)
-    file.save(save_path)
-    print(f"✅ Uploaded STL job_id={job_id} -> {save_path} order_id={order_id or 'none'}")
+    try:
+        stl_info = _save_validated_stl(file, job_id)
+    except STLValidationError as exc:
+        print(f"⚠️ STL rejected job_id={job_id}: {exc}")
+        return jsonify({
+            "success": False,
+            "error": "The mold file is incomplete or invalid. Please regenerate the mold and try again.",
+            "code": "INVALID_STL",
+        }), 422
+    except OSError as exc:
+        print(f"❌ STL save failed job_id={job_id}: {exc}")
+        return jsonify({"success": False, "error": "Could not save mold file. Please try again."}), 500
+
+    if stl_info["repaired_extra_cr"]:
+        print(f"🛠 STL_EXTRA_CR_REPAIRED job_id={job_id} triangles={stl_info['triangles']}")
+    print(f"✅ Uploaded STL job_id={job_id} -> {save_path} order_id={order_id or 'none'} "
+          f"triangles={stl_info['triangles']} size_bytes={stl_info['size_bytes']}")
 
     if order_id:
 
@@ -4780,7 +4868,7 @@ def create_checkout_session():
                 return (
                     jsonify(
                         {
-                            "error": "STL not uploaded yet for one or more items",
+                            "error": "A mold file is missing or invalid. Please regenerate or upload the mold and try again. You have not been charged.",
                             "missing_job_ids": missing,
                             "hint": "Make sure iOS uses the same job_id for upload AND checkout.",
                         }
