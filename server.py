@@ -3927,7 +3927,7 @@ def partner_order_management():
         if payment.get('status') not in ('paid', 'no_payment_required'):
             continue
         rows.append(_admin_order_summary(order_id, order))
-    rows.sort(key=lambda r: r['age_hours'] if r['age_hours'] is not None else -1, reverse=True)
+    rows.sort(key=lambda r: r['age_hours'] if r['age_hours'] is not None else float('inf'))
     total = len(rows)
     if query:
         rows = [r for r in rows if query.casefold() in ' '.join(
@@ -3940,7 +3940,6 @@ def partner_order_management():
     with ThreadPoolExecutor(max_workers=5) as pool:
         rows = list(pool.map(_admin_slant_lookup, rows))
     rows = [_admin_order_alerts(r) for r in rows]
-    rows.sort(key=lambda r: bool(r['attention']), reverse=True)
     return render_template('orders.html', current_user=current_user, rows=rows,
         query=query, total=total, matched=matched, page=page, pages=pages,
         needs_attention=sum(bool(r['attention']) for r in rows),
